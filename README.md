@@ -1,6 +1,6 @@
 # site-healthcheck
 
-Automated health monitoring and audit suite for [rajanpaudel.dev](https://rajanpaudel.dev). Runs scheduled integration tests to verify uptime, DNS resolution, SSL validity, search engine indexing, cache behavior, and regional availability across EN/JP locales.
+Automated health monitoring and audit suite for a personal portfolio site. Runs scheduled integration tests to verify uptime, DNS resolution, SSL validity, search engine indexing, cache behavior, and regional availability across multiple locales.
 
 ## Quick Start
 
