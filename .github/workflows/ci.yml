@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths: ["**.py", "requirements.txt", "pyproject.toml"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: pip install -r requirements.txt
+
+      - name: Lint
+        run: python3 -c "import py_compile; py_compile.compile('site_audit.py', doraise=True)"
+
+      - name: Collect tests
+        run: pytest tests/ --collect-only -q

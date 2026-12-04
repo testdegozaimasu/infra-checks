@@ -1,0 +1,53 @@
+name: Weekly Report
+
+on:
+  schedule:
+    - cron: "14 11 * * 1"
+    - cron: "38 16 * * 4"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  analyse:
+    runs-on: ubuntu-latest
+    timeout-minutes: 22
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [ranking, outreach]
+
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install -r requirements.txt
+
+      - name: Restore state
+        uses: actions/cache/restore@v4
+        with:
+          path: data
+          key: audit-${{ github.ref_name }}
+          restore-keys: audit-
+
+      - name: Run ${{ matrix.suite }} suite
+        run: |
+          mkdir -p data logs results
+          pytest tests/test_${{ matrix.suite }}.py -v --tb=short --junitxml=results/${{ matrix.suite }}.xml
+
+      - name: Save state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: data
+          key: audit-${{ github.ref_name }}-${{ github.run_id }}
+
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: report-${{ matrix.suite }}-${{ github.run_id }}
+          path: results/
+          retention-days: 5
