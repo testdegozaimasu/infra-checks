@@ -1,4 +1,4 @@
-"""Uptime and availability probes for rajanpaudel.dev."""
+"""Uptime and availability probes."""
 
 import pytest
 import site_audit

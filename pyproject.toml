@@ -1,7 +1,7 @@
 [project]
 name = "site-audit"
 version = "1.2.0"
-description = "Automated health checks and uptime monitoring for rajanpaudel.dev"
+description = "Automated health checks and uptime monitoring for a personal portfolio site"
 requires-python = ">=3.10"
 dependencies = [
     "requests>=2.31.0",
