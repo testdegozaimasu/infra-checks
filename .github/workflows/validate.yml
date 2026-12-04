@@ -1,0 +1,49 @@
+name: Validate
+
+on:
+  schedule:
+    - cron: "27 10 * * 2"
+    - cron: "53 21 * * 5"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install -r requirements.txt
+
+      - name: Restore state
+        uses: actions/cache/restore@v4
+        with:
+          path: data
+          key: audit-${{ github.ref_name }}
+          restore-keys: audit-
+
+      - name: Run validation suite
+        run: |
+          mkdir -p data logs results
+          pytest tests/test_validation.py -v --tb=short --junitxml=results/validation.xml
+
+      - name: Save state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: data
+          key: audit-${{ github.ref_name }}-${{ github.run_id }}
+
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: validation-${{ github.run_id }}
+          path: results/
+          retention-days: 5

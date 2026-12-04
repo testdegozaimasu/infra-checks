@@ -1,4 +1,4 @@
-.PHONY: install lint test test-uptime test-ranking test-outreach test-publish test-i18n report clean
+.PHONY: install lint test test-uptime test-ranking test-outreach test-publish test-i18n test-validation test-indexing report clean
 
 install:
 	pip install -r requirements.txt
@@ -23,6 +23,12 @@ test-publish:
 
 test-i18n:
 	pytest tests/test_i18n.py -v --tb=short
+
+test-validation:
+	pytest tests/test_validation.py -v --tb=short
+
+test-indexing:
+	pytest tests/test_indexing.py -v --tb=short
 
 report:
 	python3 site_audit.py --status

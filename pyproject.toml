@@ -24,4 +24,6 @@ markers = [
     "outreach: backlink and social signal checks",
     "publish: directory and content sync",
     "i18n: japanese locale validation",
+    "validation: structured data and link checks",
+    "indexing: multi-engine search submission",
 ]

@@ -165,6 +165,11 @@ TASK_SCHEDULE = {
     "directory_submit":     1440,    # daily
     "competitor_analysis":  1440,    # daily
     "keyword_explosion":    1440,    # daily
+    "structured_data":      720,     # every 12 hours
+    "broken_links":         1440,    # daily
+    "multi_engine_index":   480,     # every 8 hours
+    "security_headers":     1440,    # daily
+    "rich_preview":         1440,    # daily
 }
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -491,6 +496,11 @@ DEFAULT_STATE = {
     "keyword_variations": 0,
     "easy_win_keywords": [],
     "pass_num": 0,
+    "structured_data_checks": [],
+    "broken_links_found": [],
+    "multi_engine_pings": [],
+    "security_header_checks": [],
+    "rich_preview_checks": [],
 }
 
 def load_state():
@@ -2679,6 +2689,550 @@ def show_status(state):
 
 
 # ═════════════════════════════════════════════════════════════════════════════
+#  TASK 14: STRUCTURED DATA VALIDATION (every 12 hours)
+# ═════════════════════════════════════════════════════════════════════════════
+
+def task_structured_data(state, dry_run=False):
+    """Validate JSON-LD structured data on every page."""
+    log("  ── STRUCTURED DATA VALIDATION ──")
+
+    if dry_run:
+        log("  [dry-run] Would validate JSON-LD on all pages")
+        return
+
+    pages = _fetch_sitemap_urls()
+    log(f"    Checking structured data on {len(pages)} pages...")
+
+    check = {
+        "timestamp": datetime.now().isoformat(),
+        "pages_checked": 0,
+        "schemas_found": [],
+        "issues": [],
+    }
+
+    required_schemas = {"Person", "WebSite", "WebPage", "BreadcrumbList"}
+
+    for url in pages[:20]:
+        html = safe_fetch(url, timeout=15)
+        if not html:
+            continue
+        check["pages_checked"] += 1
+
+        # Extract JSON-LD blocks
+        bs4 = get_bs4()
+        soup = bs4.BeautifulSoup(html, "html.parser")
+        ld_scripts = soup.find_all("script", {"type": "application/ld+json"})
+
+        page_schemas = set()
+        for script in ld_scripts:
+            try:
+                data = json.loads(script.string)
+                items = data if isinstance(data, list) else [data]
+                for item in items:
+                    schema_type = item.get("@type", "Unknown")
+                    page_schemas.add(schema_type)
+                    if schema_type not in check["schemas_found"]:
+                        check["schemas_found"].append(schema_type)
+
+                    # Validate required fields per type
+                    if schema_type == "Person":
+                        for field in ("name", "url", "jobTitle"):
+                            if not item.get(field):
+                                check["issues"].append(f"{url}: Person missing '{field}'")
+                    elif schema_type == "WebSite":
+                        if not item.get("url"):
+                            check["issues"].append(f"{url}: WebSite missing 'url'")
+                    elif schema_type == "WebPage":
+                        for field in ("name", "description"):
+                            if not item.get(field):
+                                check["issues"].append(f"{url}: WebPage missing '{field}'")
+            except (json.JSONDecodeError, TypeError, AttributeError):
+                check["issues"].append(f"{url}: Malformed JSON-LD block")
+
+        # Check for missing schema types on main page
+        if url == SITE_URL or url == SITE_URL + "/":
+            missing = required_schemas - page_schemas
+            for m in missing:
+                check["issues"].append(f"Homepage missing {m} schema")
+
+        time.sleep(random.uniform(1, 3))
+
+    log(f"    Pages checked: {check['pages_checked']}")
+    log(f"    Schema types found: {', '.join(check['schemas_found']) or 'NONE'}")
+
+    if check["issues"]:
+        log(f"    Issues ({len(check['issues'])}):")
+        for issue in check["issues"][:10]:
+            log(f"      ✗ {issue}")
+    else:
+        log(f"    ✓ All structured data valid")
+
+    state["structured_data_checks"].append(check)
+    log("    Structured data validation complete")
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+#  TASK 15: BROKEN LINK CHECKER (daily)
+# ═════════════════════════════════════════════════════════════════════════════
+
+def task_broken_links(state, dry_run=False):
+    """Crawl site and find broken internal/external links."""
+    log("  ── BROKEN LINK CHECKER ──")
+
+    if dry_run:
+        log("  [dry-run] Would crawl site for broken links")
+        return
+
+    pages = _fetch_sitemap_urls()
+    log(f"    Crawling {len(pages)} pages for broken links...")
+
+    broken = []
+    checked_urls = set()
+
+    for page_url in pages[:15]:
+        html = safe_fetch(page_url, timeout=15)
+        if not html:
+            continue
+
+        bs4 = get_bs4()
+        soup = bs4.BeautifulSoup(html, "html.parser")
+        links = soup.find_all("a", href=True)
+
+        for link in links:
+            href = link["href"].strip()
+
+            # Skip anchors, mailto, tel, javascript
+            if href.startswith(("#", "mailto:", "tel:", "javascript:")):
+                continue
+
+            # Resolve relative URLs
+            if href.startswith("/"):
+                href = SITE_URL + href
+            elif not href.startswith("http"):
+                continue
+
+            # Skip already checked
+            if href in checked_urls:
+                continue
+            checked_urls.add(href)
+
+            # Only check links pointing to our domain or external links we reference
+            parsed = urlparse(href)
+            is_internal = BOT_DOMAIN in parsed.netloc
+
+            status, resp_time, _ = safe_fetch_status(href, timeout=10, use_bot=True)
+
+            if status == 0:
+                broken.append({
+                    "source": page_url,
+                    "target": href,
+                    "status": "timeout",
+                    "internal": is_internal,
+                })
+                log(f"      ✗ TIMEOUT: {href} (from {page_url})")
+            elif status >= 400:
+                broken.append({
+                    "source": page_url,
+                    "target": href,
+                    "status": status,
+                    "internal": is_internal,
+                })
+                log(f"      ✗ {status}: {href} (from {page_url})")
+
+            time.sleep(random.uniform(0.5, 2))
+
+    log(f"    Links checked: {len(checked_urls)}")
+    log(f"    Broken links found: {len(broken)}")
+
+    internal_broken = [b for b in broken if b["internal"]]
+    external_broken = [b for b in broken if not b["internal"]]
+
+    if internal_broken:
+        log(f"    CRITICAL — {len(internal_broken)} broken internal links:")
+        for b in internal_broken:
+            log(f"      {b['status']}: {b['target']}")
+
+    if external_broken:
+        log(f"    Warning — {len(external_broken)} broken external links:")
+        for b in external_broken[:10]:
+            log(f"      {b['status']}: {b['target']}")
+
+    if not broken:
+        log(f"    ✓ No broken links found")
+
+    state["broken_links_found"] = broken
+    log("    Broken link check complete")
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+#  TASK 16: MULTI-ENGINE INDEXING (every 8 hours)
+# ═════════════════════════════════════════════════════════════════════════════
+
+def task_multi_engine_index(state, dry_run=False):
+    """Submit site to Yandex, Bing IndexNow, Naver, Seznam, and other search engines."""
+    log("  ── MULTI-ENGINE INDEXING ──")
+
+    if dry_run:
+        log("  [dry-run] Would submit to Yandex, Naver, Seznam, Bing IndexNow")
+        return
+
+    pages = _fetch_sitemap_urls()
+    results = {}
+
+    # 1. Bing IndexNow (batch submit all pages)
+    log("    Submitting to Bing IndexNow...")
+    try:
+        payload = {
+            "host": BOT_DOMAIN,
+            "key": INDEXNOW_KEY,
+            "keyLocation": f"{SITE_URL}/{INDEXNOW_KEY}.txt",
+            "urlList": pages[:100],
+        }
+        r = get_requests().post(
+            "https://api.indexnow.org/indexnow",
+            json=payload,
+            headers={"Content-Type": "application/json; charset=utf-8"},
+            timeout=15,
+        )
+        results["indexnow"] = r.status_code in (200, 202)
+        log(f"      {'✓' if results['indexnow'] else '✗'} IndexNow: {r.status_code}")
+        r.close()
+    except Exception as e:
+        results["indexnow"] = False
+        log(f"      ✗ IndexNow error: {e}")
+
+    time.sleep(2)
+
+    # 2. Yandex webmaster ping
+    log("    Pinging Yandex...")
+    try:
+        yandex_url = f"https://yandex.com/indexnow?url={quote_plus(SITE_URL)}&key={INDEXNOW_KEY}"
+        r = get_requests().get(yandex_url, headers=bot_headers(), timeout=15)
+        results["yandex"] = r.status_code in (200, 202)
+        log(f"      {'✓' if results['yandex'] else '✗'} Yandex: {r.status_code}")
+        r.close()
+    except Exception as e:
+        results["yandex"] = False
+        log(f"      ✗ Yandex error: {e}")
+
+    time.sleep(2)
+
+    # 3. Naver webmaster ping
+    log("    Pinging Naver...")
+    try:
+        naver_url = f"https://searchadvisor.naver.com/indexnow?url={quote_plus(SITE_URL)}&key={INDEXNOW_KEY}"
+        r = get_requests().get(naver_url, headers=bot_headers(), timeout=15)
+        results["naver"] = r.status_code in (200, 202)
+        log(f"      {'✓' if results['naver'] else '✗'} Naver: {r.status_code}")
+        r.close()
+    except Exception as e:
+        results["naver"] = False
+        log(f"      ✗ Naver error: {e}")
+
+    time.sleep(2)
+
+    # 4. Seznam.cz (Czech search engine, supports IndexNow)
+    log("    Pinging Seznam...")
+    try:
+        seznam_url = f"https://search.seznam.cz/indexnow?url={quote_plus(SITE_URL)}&key={INDEXNOW_KEY}"
+        r = get_requests().get(seznam_url, headers=bot_headers(), timeout=15)
+        results["seznam"] = r.status_code in (200, 202)
+        log(f"      {'✓' if results['seznam'] else '✗'} Seznam: {r.status_code}")
+        r.close()
+    except Exception as e:
+        results["seznam"] = False
+        log(f"      ✗ Seznam error: {e}")
+
+    time.sleep(2)
+
+    # 5. Google ping (sitemap)
+    log("    Pinging Google sitemap...")
+    try:
+        google_url = f"https://www.google.com/ping?sitemap={quote_plus(SITEMAP_URL)}"
+        r = get_requests().get(google_url, headers=bot_headers(), timeout=15)
+        results["google_sitemap"] = r.status_code == 200
+        log(f"      {'✓' if results['google_sitemap'] else '✗'} Google Sitemap Ping: {r.status_code}")
+        r.close()
+    except Exception as e:
+        results["google_sitemap"] = False
+        log(f"      ✗ Google ping error: {e}")
+
+    time.sleep(2)
+
+    # 6. Bing sitemap ping
+    log("    Pinging Bing sitemap...")
+    try:
+        bing_url = f"https://www.bing.com/ping?sitemap={quote_plus(SITEMAP_URL)}"
+        r = get_requests().get(bing_url, headers=bot_headers(), timeout=15)
+        results["bing_sitemap"] = r.status_code == 200
+        log(f"      {'✓' if results['bing_sitemap'] else '✗'} Bing Sitemap Ping: {r.status_code}")
+        r.close()
+    except Exception as e:
+        results["bing_sitemap"] = False
+        log(f"      ✗ Bing ping error: {e}")
+
+    # 7. Submit each page individually to IndexNow partners
+    log(f"    Submitting {len(pages)} individual URLs to IndexNow network...")
+    for page in pages[:20]:
+        for engine_name, engine_url in [
+            ("indexnow.org", "https://api.indexnow.org/indexnow"),
+            ("bing", "https://www.bing.com/indexnow"),
+            ("yandex", "https://yandex.com/indexnow"),
+        ]:
+            try:
+                params = {"url": page, "key": INDEXNOW_KEY}
+                r = get_requests().get(engine_url, params=params, headers=bot_headers(), timeout=10)
+                r.close()
+            except Exception:
+                pass
+        time.sleep(random.uniform(1, 3))
+
+    success_count = sum(1 for v in results.values() if v)
+    log(f"    Multi-engine results: {success_count}/{len(results)} successful")
+
+    state["multi_engine_pings"].append({
+        "timestamp": datetime.now().isoformat(),
+        "results": results,
+        "pages_submitted": len(pages),
+    })
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+#  TASK 17: SECURITY HEADERS AUDIT (daily)
+# ═════════════════════════════════════════════════════════════════════════════
+
+def task_security_headers(state, dry_run=False):
+    """Check HTTP security headers — Google uses HTTPS/security as ranking signal."""
+    log("  ── SECURITY HEADERS AUDIT ──")
+
+    if dry_run:
+        log("  [dry-run] Would check security headers")
+        return
+
+    check = {
+        "timestamp": datetime.now().isoformat(),
+        "headers_present": [],
+        "headers_missing": [],
+        "score": 0,
+    }
+
+    # Headers that matter for SEO and security
+    important_headers = {
+        "strict-transport-security": "HSTS — tells Google site is HTTPS-only (ranking signal)",
+        "content-security-policy": "CSP — prevents XSS, signals site security to crawlers",
+        "x-content-type-options": "Prevents MIME sniffing attacks",
+        "x-frame-options": "Prevents clickjacking",
+        "referrer-policy": "Controls referrer info sent to other sites",
+        "permissions-policy": "Controls browser feature access",
+        "x-xss-protection": "Legacy XSS protection header",
+    }
+
+    # SEO-specific headers
+    seo_headers = {
+        "x-robots-tag": "Controls indexing at HTTP level (more flexible than meta robots)",
+        "link": "HTTP Link header for canonical, hreflang, pagination",
+        "cache-control": "Cache directives — affects page speed (ranking signal)",
+        "content-encoding": "Compression (gzip/br) — affects page speed",
+        "vary": "Proper Vary header for mobile/desktop serving",
+    }
+
+    try:
+        r = get_requests().get(SITE_URL, headers=bot_headers(), timeout=15, allow_redirects=True)
+        resp_headers = {k.lower(): v for k, v in r.headers.items()}
+        r.close()
+
+        # Check security headers
+        log("    Security headers:")
+        for header, description in important_headers.items():
+            if header in resp_headers:
+                check["headers_present"].append(header)
+                check["score"] += 1
+                log(f"      ✓ {header}")
+            else:
+                check["headers_missing"].append(header)
+                log(f"      ✗ {header} — {description}")
+
+        # Check SEO headers
+        log("    SEO-relevant headers:")
+        for header, description in seo_headers.items():
+            if header in resp_headers:
+                check["headers_present"].append(header)
+                log(f"      ✓ {header}: {resp_headers[header][:80]}")
+            else:
+                log(f"      ~ {header} — {description}")
+
+        # Check HTTPS redirect
+        log("    HTTPS redirect:")
+        try:
+            r2 = get_requests().get(
+                SITE_URL.replace("https://", "http://"),
+                headers=bot_headers(), timeout=10, allow_redirects=False
+            )
+            if r2.status_code in (301, 302, 307, 308):
+                location = r2.headers.get("location", "")
+                if "https://" in location:
+                    check["score"] += 2
+                    log(f"      ✓ HTTP→HTTPS redirect ({r2.status_code})")
+                else:
+                    log(f"      ✗ Redirects but NOT to HTTPS: {location}")
+            else:
+                log(f"      ✗ No HTTPS redirect (status {r2.status_code})")
+            r2.close()
+        except Exception:
+            log(f"      ~ Could not test HTTP redirect")
+
+        max_score = len(important_headers) + 2  # +2 for HTTPS redirect
+        pct = int(check["score"] / max_score * 100)
+        log(f"    Security score: {check['score']}/{max_score} ({pct}%)")
+
+        if check["headers_missing"]:
+            log(f"    RECOMMENDATION: Add these headers to improve SEO ranking signals:")
+            for h in check["headers_missing"][:5]:
+                log(f"      → {h}: {important_headers.get(h, '')}")
+
+    except Exception as e:
+        log(f"    ✗ Error checking headers: {e}")
+
+    state["security_header_checks"].append(check)
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+#  TASK 18: RICH PREVIEW VALIDATION (daily)
+# ═════════════════════════════════════════════════════════════════════════════
+
+def task_rich_preview(state, dry_run=False):
+    """Validate Open Graph, Twitter Cards, and social previews for all pages."""
+    log("  ── RICH PREVIEW VALIDATION ──")
+
+    if dry_run:
+        log("  [dry-run] Would validate OG tags, Twitter Cards, favicons")
+        return
+
+    pages = _fetch_sitemap_urls()
+    log(f"    Checking rich previews on {len(pages)} pages...")
+
+    check = {
+        "timestamp": datetime.now().isoformat(),
+        "pages_checked": 0,
+        "issues": [],
+        "og_complete": 0,
+        "twitter_complete": 0,
+    }
+
+    required_og = ["og:title", "og:description", "og:image", "og:url", "og:type", "og:site_name"]
+    required_twitter = ["twitter:card", "twitter:title", "twitter:description", "twitter:image"]
+
+    for url in pages[:20]:
+        html = safe_fetch(url, timeout=15)
+        if not html:
+            continue
+        check["pages_checked"] += 1
+
+        bs4 = get_bs4()
+        soup = bs4.BeautifulSoup(html, "html.parser")
+
+        # Check Open Graph tags
+        og_found = {}
+        for tag in required_og:
+            meta = soup.find("meta", property=tag)
+            if meta and meta.get("content"):
+                og_found[tag] = meta["content"]
+            else:
+                check["issues"].append(f"{url}: Missing {tag}")
+
+        if len(og_found) == len(required_og):
+            check["og_complete"] += 1
+
+        # Check Twitter Card tags
+        tw_found = {}
+        for tag in required_twitter:
+            meta = soup.find("meta", attrs={"name": tag}) or soup.find("meta", property=tag)
+            if meta and meta.get("content"):
+                tw_found[tag] = meta["content"]
+            else:
+                check["issues"].append(f"{url}: Missing {tag}")
+
+        if len(tw_found) == len(required_twitter):
+            check["twitter_complete"] += 1
+
+        # Check canonical tag
+        canonical = soup.find("link", rel="canonical")
+        if not canonical or not canonical.get("href"):
+            check["issues"].append(f"{url}: Missing canonical tag")
+
+        # Check title and meta description
+        title = soup.find("title")
+        if not title or not title.string or len(title.string.strip()) < 10:
+            check["issues"].append(f"{url}: Title tag missing or too short")
+        elif len(title.string.strip()) > 60:
+            check["issues"].append(f"{url}: Title too long ({len(title.string.strip())} chars, aim for <60)")
+
+        meta_desc = soup.find("meta", attrs={"name": "description"})
+        if not meta_desc or not meta_desc.get("content"):
+            check["issues"].append(f"{url}: Missing meta description")
+        elif len(meta_desc["content"]) < 50:
+            check["issues"].append(f"{url}: Meta description too short ({len(meta_desc['content'])} chars)")
+        elif len(meta_desc["content"]) > 160:
+            check["issues"].append(f"{url}: Meta description too long ({len(meta_desc['content'])} chars, aim for <160)")
+
+        # Check hreflang for JP market
+        hreflangs = soup.find_all("link", rel="alternate", hreflang=True)
+        hreflang_langs = [h.get("hreflang") for h in hreflangs]
+        if "ja" not in hreflang_langs and "ja-JP" not in hreflang_langs:
+            check["issues"].append(f"{url}: Missing hreflang='ja' (critical for JP market)")
+        if "en" not in hreflang_langs and "en-US" not in hreflang_langs:
+            check["issues"].append(f"{url}: Missing hreflang='en'")
+
+        # Check favicon
+        favicon = soup.find("link", rel=lambda x: x and "icon" in x.lower() if isinstance(x, str) else (x and any("icon" in v.lower() for v in x)))
+        if not favicon:
+            check["issues"].append(f"{url}: Missing favicon link tag")
+
+        # Check og:image dimensions hint
+        if "og:image" in og_found:
+            og_img_w = soup.find("meta", property="og:image:width")
+            og_img_h = soup.find("meta", property="og:image:height")
+            if not og_img_w or not og_img_h:
+                check["issues"].append(f"{url}: Missing og:image:width/height (social platforms show blank preview)")
+
+        time.sleep(random.uniform(1, 3))
+
+    log(f"    Pages checked: {check['pages_checked']}")
+    log(f"    Open Graph complete: {check['og_complete']}/{check['pages_checked']}")
+    log(f"    Twitter Cards complete: {check['twitter_complete']}/{check['pages_checked']}")
+
+    if check["issues"]:
+        # Group issues by type
+        unique_types = set()
+        for issue in check["issues"]:
+            part = issue.split(": ", 1)[-1] if ": " in issue else issue
+            unique_types.add(part.split(" (")[0])
+
+        log(f"    Issues found ({len(check['issues'])} total, {len(unique_types)} unique types):")
+        shown = set()
+        for issue in check["issues"]:
+            itype = issue.split(": ", 1)[-1].split(" (")[0]
+            if itype not in shown:
+                shown.add(itype)
+                log(f"      ✗ {issue}")
+                if len(shown) >= 15:
+                    break
+    else:
+        log(f"    ✓ All rich previews valid")
+
+    # Actionable recommendations
+    if check["og_complete"] < check["pages_checked"]:
+        log(f"    FIX: Add Open Graph tags — this controls how your site appears on Facebook, LinkedIn, Slack, Discord")
+    if check["twitter_complete"] < check["pages_checked"]:
+        log(f"    FIX: Add Twitter Card tags — controls appearance on Twitter/X when someone shares your URL")
+    if any("hreflang" in i for i in check["issues"]):
+        log(f"    FIX: Add hreflang tags — CRITICAL for ranking in both Google.com and Google.co.jp")
+
+    state["rich_preview_checks"].append(check)
+    log("    Rich preview validation complete")
+
+
+# ═════════════════════════════════════════════════════════════════════════════
 #  MAIN LOOP
 # ═════════════════════════════════════════════════════════════════════════════
 
@@ -2696,6 +3250,11 @@ TASKS = {
     "directory_submit":     ("Directory Submit",    task_directory_submit),
     "competitor_analysis":  ("Competitor Analysis", task_competitor_analysis),
     "keyword_explosion":    ("Keyword Explosion",   task_keyword_explosion),
+    "structured_data":      ("Structured Data",     task_structured_data),
+    "broken_links":         ("Broken Links",        task_broken_links),
+    "multi_engine_index":   ("Multi-Engine Index",  task_multi_engine_index),
+    "security_headers":     ("Security Headers",    task_security_headers),
+    "rich_preview":         ("Rich Preview",        task_rich_preview),
 }
 
 # Short aliases for --task flag
@@ -2714,6 +3273,11 @@ TASK_ALIASES = {
     "dirs":      "directory_submit",
     "competitor":"competitor_analysis",
     "keywords":  "keyword_explosion",
+    "schema":    "structured_data",
+    "links":     "broken_links",
+    "multieng":  "multi_engine_index",
+    "security":  "security_headers",
+    "preview":   "rich_preview",
 }
 
 
