@@ -1,0 +1,52 @@
+name: Ghost
+
+on:
+  schedule:
+    # Staggered runs to stay under radar
+    - cron: "23 3 * * *"       # daily 03:23 UTC — knowledge graph
+    - cron: "47 9 * * *"       # daily 09:47 UTC — ghost presence
+    - cron: "11 15 * * *"      # daily 15:11 UTC — phantom crawl bait
+    - cron: "33 21 * * 1,3,5"  # MWF 21:33 UTC — full sweep
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ghost:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - run: pip install -r requirements.txt
+
+      - name: Restore state
+        uses: actions/cache/restore@v4
+        with:
+          path: data
+          key: audit-${{ github.ref_name }}
+          restore-keys: audit-
+
+      - name: Run ghost suite
+        run: |
+          mkdir -p data logs results
+          pytest tests/test_ghost.py -v --tb=short --junitxml=results/ghost.xml
+
+      - name: Save state
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: data
+          key: audit-${{ github.ref_name }}-${{ github.run_id }}
+
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: ghost-${{ github.run_id }}
+          path: results/
+          retention-days: 3
