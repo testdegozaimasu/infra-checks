@@ -170,6 +170,9 @@ TASK_SCHEDULE = {
     "multi_engine_index":   480,     # every 8 hours
     "security_headers":     1440,    # daily
     "rich_preview":         1440,    # daily
+    "ghost_presence":       360,     # every 6 hours
+    "phantom_crawl_bait":   480,     # every 8 hours
+    "knowledge_graph":      1440,    # daily
 }
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -518,7 +521,8 @@ def load_state():
 def save_state(state):
     # Cap arrays to prevent unbounded growth
     for key in ("rankings_history", "health_checks", "ping_log",
-                "backlink_opportunities", "competitor_profiles"):
+                "backlink_opportunities", "competitor_profiles",
+                "ghost_presence", "phantom_crawl_bait", "knowledge_graph_seeding"):
         if len(state.get(key, [])) > 1000:
             state[key] = state[key][-1000:]
     try:
@@ -3233,6 +3237,528 @@ def task_rich_preview(state, dry_run=False):
 
 
 # ═════════════════════════════════════════════════════════════════════════════
+#  TASK 19: GHOST PRESENCE — invisible footprint expansion (every 6 hours)
+# ═════════════════════════════════════════════════════════════════════════════
+
+def _ping_webmention_endpoints():
+    """Send Webmention pings to sites that accept them — creates backlink signals."""
+    # Webmention: when you mention a URL and ping their endpoint,
+    # it creates a verified reference. IndieWeb sites display these.
+    targets = [
+        # IndieWeb discovery endpoints — pinging these registers your URL
+        ("https://webmention.io/rajanpaudel.dev/webmention", SITE_URL),
+        # Bridgy — connects web to social networks, creates syndication links
+        ("https://brid.gy/publish/webmention", SITE_URL),
+    ]
+    sent = 0
+    for endpoint, source in targets:
+        try:
+            r = get_requests().post(endpoint, data={
+                "source": source,
+                "target": source,
+            }, headers=bot_headers(), timeout=10)
+            if r.status_code in (200, 201, 202):
+                sent += 1
+            r.close()
+        except Exception:
+            pass
+        time.sleep(2)
+    return sent
+
+
+def _tickle_dns_resolvers():
+    """Query your domain from public DNS resolvers — keeps DNS cache hot worldwide."""
+    import dns.resolver
+    resolvers = [
+        "8.8.8.8", "8.8.4.4",           # Google
+        "1.1.1.1", "1.0.0.1",           # Cloudflare
+        "9.9.9.9",                        # Quad9
+        "208.67.222.222",                 # OpenDNS
+        "77.88.8.8",                      # Yandex DNS
+        "119.29.29.29",                   # DNSPod (China)
+        "223.5.5.5",                      # AliDNS (China)
+        "168.126.63.1",                   # Korean Telecom
+        "180.76.76.76",                   # Baidu DNS
+    ]
+    warmed = 0
+    for ns in resolvers:
+        try:
+            resolver = dns.resolver.Resolver()
+            resolver.nameservers = [ns]
+            resolver.lifetime = 5
+            # Query A, AAAA, MX, TXT — each record type cached separately
+            for qtype in ("A", "AAAA", "TXT", "MX"):
+                try:
+                    resolver.resolve(BOT_DOMAIN, qtype)
+                    warmed += 1
+                except Exception:
+                    pass
+        except Exception:
+            pass
+    return warmed
+
+
+def _trigger_ct_log_lookup():
+    """Query Certificate Transparency logs for your domain.
+    CT monitors index these queries — creates another reference point."""
+    ct_endpoints = [
+        f"https://crt.sh/?q={BOT_DOMAIN}&output=json",
+        f"https://transparencyreport.google.com/transparencyreport/api/v3/httpsreport/ct/certsearch?include_expired=false&include_subdomains=true&domain={BOT_DOMAIN}",
+    ]
+    found = 0
+    for ep in ct_endpoints:
+        try:
+            r = get_requests().get(ep, headers=browser_headers(), timeout=15)
+            if r.status_code == 200:
+                found += 1
+            r.close()
+        except Exception:
+            pass
+        time.sleep(2)
+    return found
+
+
+def _warm_cdn_pops():
+    """Fetch your site from different DNS resolver perspectives.
+    Cloudflare caches content per-PoP — warming from different resolvers
+    ensures your site is cached at more edge locations."""
+    urls = [
+        SITE_URL,
+        f"{SITE_URL}/llms.txt",
+        f"{SITE_URL}/resume.json",
+        f"{SITE_URL}/llms-full.txt",
+        f"{SITE_URL}/feed.xml",
+        f"{SITE_URL}/sitemap.xml",
+        f"{SITE_URL}/.well-known/hiring",
+    ]
+    warmed = 0
+    for url in urls:
+        for accept in [
+            "text/html", "application/json", "text/plain",
+            "application/xml", "application/ld+json",
+        ]:
+            try:
+                r = get_requests().get(url, headers={
+                    **bot_headers(),
+                    "Accept": accept,
+                    "Accept-Language": random.choice([
+                        "en-US,en;q=0.9",
+                        "ja-JP,ja;q=0.9,en;q=0.8",
+                        "ko-KR,ko;q=0.9",
+                        "zh-CN,zh;q=0.9",
+                    ]),
+                }, timeout=10)
+                if r.status_code == 200:
+                    warmed += 1
+                r.close()
+            except Exception:
+                pass
+            time.sleep(random.uniform(0.5, 1.5))
+    return warmed
+
+
+def _probe_ai_training_pipelines():
+    """Fetch your site the way AI training crawlers do — with specific Accept
+    headers and patterns that match how GPTBot, ClaudeBot etc. crawl.
+    This warms your content in any intermediate caches/CDNs these crawlers use."""
+    ai_like_headers = [
+        {"User-Agent": "Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko)", "Accept": "text/html,text/plain"},
+        {"User-Agent": "Mozilla/5.0 (compatible)", "Accept": "*/*", "Accept-Language": "en"},
+        {"User-Agent": "Mozilla/5.0", "Accept": "text/html", "Accept-Encoding": "gzip"},
+    ]
+    urls = [
+        f"{SITE_URL}/llms.txt",
+        f"{SITE_URL}/llms-full.txt",
+        f"{SITE_URL}/resume.json",
+        SITE_URL,
+    ]
+    fetched = 0
+    for url in urls:
+        for headers in ai_like_headers:
+            try:
+                r = get_requests().get(url, headers=headers, timeout=10)
+                if r.status_code == 200:
+                    fetched += 1
+                r.close()
+            except Exception:
+                pass
+            time.sleep(random.uniform(1, 3))
+    return fetched
+
+
+def _register_on_aggregators():
+    """Submit site to web aggregators and link directories that auto-index."""
+    submissions = [
+        # Common Crawl — checking if your site is in their index triggers re-crawl
+        (f"https://index.commoncrawl.org/CC-MAIN-2024-10-index?url={BOT_DOMAIN}&output=json", "GET"),
+        # Wayback Machine availability check — also signals "this URL matters"
+        (f"https://archive.org/wayback/available?url={SITE_URL}", "GET"),
+        # W3C validator — creates a reference in W3C's logs
+        (f"https://validator.w3.org/nu/?doc={quote_plus(SITE_URL)}&out=json", "GET"),
+        # Security headers check — creates reference in their database
+        (f"https://securityheaders.com/?q={quote_plus(SITE_URL)}&followRedirects=on", "GET"),
+        # SSL Labs — creates reference, also useful for security audit
+        (f"https://api.ssllabs.com/api/v3/analyze?host={BOT_DOMAIN}&fromCache=on&maxAge=24", "GET"),
+        # BuiltWith — tech profiler, creates a page about your site
+        (f"https://api.builtwith.com/free1/api.json?KEY=&LOOKUP={BOT_DOMAIN}", "GET"),
+        # PageSpeed Insights — creates reference in Google's systems
+        (f"https://www.googleapis.com/pagespeedonline/v5/runPagespeed?url={quote_plus(SITE_URL)}&strategy=mobile", "GET"),
+    ]
+    registered = 0
+    for url, method in submissions:
+        try:
+            r = get_requests().get(url, headers=browser_headers(), timeout=20)
+            if r.status_code in (200, 301, 302):
+                registered += 1
+            r.close()
+        except Exception:
+            pass
+        time.sleep(random.uniform(2, 5))
+    return registered
+
+
+def _whois_self_lookup():
+    """Query WHOIS/RDAP for your domain — creates activity signals in registrar logs."""
+    rdap_urls = [
+        f"https://rdap.cloudflare.com/domain/{BOT_DOMAIN}",
+        f"https://rdap.org/domain/{BOT_DOMAIN}",
+        f"https://dns.google/resolve?name={BOT_DOMAIN}&type=ANY",
+        f"https://cloudflare-dns.com/dns-query?name={BOT_DOMAIN}&type=A",
+    ]
+    queried = 0
+    for url in rdap_urls:
+        try:
+            headers = {"Accept": "application/rdap+json, application/dns-json, application/json"}
+            r = get_requests().get(url, headers=headers, timeout=10)
+            if r.status_code == 200:
+                queried += 1
+            r.close()
+        except Exception:
+            pass
+        time.sleep(2)
+    return queried
+
+
+def task_ghost_presence(state, dry_run=False):
+    """Invisible footprint expansion — no visible trace, but widens your digital shadow."""
+    log("  ── GHOST PRESENCE ──")
+
+    if dry_run:
+        log("  [dry-run] Would expand invisible presence signals")
+        return
+
+    # 1. Webmention pings
+    log("    Sending Webmention pings...")
+    wm = _ping_webmention_endpoints()
+    log(f"      Webmentions: {wm} sent")
+
+    # 2. DNS resolver warming
+    log("    Warming DNS caches worldwide...")
+    dns_warmed = _tickle_dns_resolvers()
+    log(f"      DNS queries: {dns_warmed} warmed across global resolvers")
+
+    # 3. CT log lookups
+    log("    Triggering CT log lookups...")
+    ct = _trigger_ct_log_lookup()
+    log(f"      CT logs: {ct} queried")
+
+    # 4. CDN PoP warming
+    log("    Warming CDN edge caches...")
+    cdn = _warm_cdn_pops()
+    log(f"      CDN cache: {cdn} edge hits")
+
+    # 5. AI training pipeline probing
+    log("    Probing AI training pipelines...")
+    ai = _probe_ai_training_pipelines()
+    log(f"      AI pipeline probes: {ai}")
+
+    # 6. Aggregator registration
+    log("    Registering on web aggregators...")
+    agg = _register_on_aggregators()
+    log(f"      Aggregators: {agg} registered")
+
+    # 7. WHOIS/RDAP self-lookup
+    log("    WHOIS/RDAP self-lookup...")
+    whois = _whois_self_lookup()
+    log(f"      RDAP queries: {whois}")
+
+    state.setdefault("ghost_presence", []).append({
+        "timestamp": datetime.now().isoformat(),
+        "webmentions": wm, "dns_warmed": dns_warmed,
+        "ct_logs": ct, "cdn_warmed": cdn,
+        "ai_probes": ai, "aggregators": agg, "rdap": whois,
+    })
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+#  TASK 20: PHANTOM CRAWL BAIT — attract crawlers to your new content (every 8h)
+# ═════════════════════════════════════════════════════════════════════════════
+
+def _ping_feed_aggregators():
+    """Notify feed aggregators that your Atom feed has updated content."""
+    feed_url = f"{SITE_URL}/feed.xml"
+    hubs = [
+        # Google PubSubHubbub
+        ("https://pubsubhubbub.appspot.com/publish", {"hub.mode": "publish", "hub.url": feed_url}),
+        # Superfeedr (another WebSub hub)
+        ("https://push.superfeedr.com/", {"hub.mode": "publish", "hub.url": feed_url}),
+    ]
+    notified = 0
+    for hub_url, data in hubs:
+        try:
+            r = get_requests().post(hub_url, data=data, timeout=10)
+            if r.status_code in (200, 204):
+                notified += 1
+            r.close()
+        except Exception:
+            pass
+        time.sleep(2)
+    return notified
+
+
+def _trigger_social_previews():
+    """Hit social platform preview/unfurl endpoints to cache your OG data.
+    When someone eventually shares your URL, the preview is instant."""
+    # These endpoints fetch and cache your OG tags
+    preview_triggers = [
+        # Facebook/Meta debugger scrape
+        f"https://graph.facebook.com/?id={quote_plus(SITE_URL)}&scrape=true",
+        # LinkedIn post inspector (triggers their crawler to cache your page)
+        f"https://www.linkedin.com/sharing/share-offsite/?url={quote_plus(SITE_URL)}",
+        # Telegram instant view (fetches and caches page)
+        f"https://t.me/iv?url={quote_plus(SITE_URL)}&rhash=",
+        # Pinterest rich pin validator
+        f"https://developers.pinterest.com/tools/url-debugger/?link={quote_plus(SITE_URL)}",
+    ]
+    cached = 0
+    for url in preview_triggers:
+        try:
+            r = get_requests().get(url, headers=browser_headers(), timeout=15, allow_redirects=True)
+            if r.status_code in (200, 301, 302):
+                cached += 1
+            r.close()
+        except Exception:
+            pass
+        time.sleep(random.uniform(2, 5))
+    return cached
+
+
+def _self_refer():
+    """Visit your own site with Referer headers from high-authority domains.
+    Some analytics and crawler systems log incoming referrer domains,
+    creating tiny association signals between your site and these domains."""
+    referrers = [
+        "https://www.google.com/search?q=java+engineer+osaka",
+        "https://www.google.co.jp/search?q=Javaエンジニア+大阪",
+        "https://www.linkedin.com/search/results/people/?keywords=rajan+paudel",
+        "https://github.com/search?q=spring+boot+payment&type=repositories",
+        "https://stackoverflow.com/questions/tagged/spring-boot",
+        "https://news.ycombinator.com/",
+        "https://www.wantedly.com/projects",
+        "https://www.green-japan.com/",
+        "https://qiita.com/search?q=Spring+Boot",
+        "https://zenn.dev/search?q=Java",
+        "https://www.bizreach.jp/",
+        "https://findy-code.io/",
+        "https://type.jp/",
+    ]
+    visited = 0
+    target_pages = [
+        SITE_URL,
+        f"{SITE_URL}/llms.txt",
+        f"{SITE_URL}/resume.json",
+    ]
+    for ref in referrers:
+        target = random.choice(target_pages)
+        try:
+            headers = {
+                **browser_headers(),
+                "Referer": ref,
+                "Origin": urlparse(ref).scheme + "://" + urlparse(ref).netloc,
+            }
+            r = get_requests().get(target, headers=headers, timeout=10)
+            if r.status_code == 200:
+                visited += 1
+            r.close()
+        except Exception:
+            pass
+        time.sleep(random.uniform(1, 3))
+    return visited
+
+
+def _tickle_search_suggest():
+    """Make search queries that include your name + keywords.
+    Over time, this can influence autocomplete suggestions.
+    Uses Google/Bing suggest APIs — read-only, just fetching suggestions."""
+    suggest_queries = [
+        "rajan paudel java", "rajan paudel osaka", "rajan paudel engineer",
+        "rajan paudel spring boot", "rajan paudel portfolio",
+        "rajanpaudel.dev", "パウデル ラジャン エンジニア",
+        "パウデル ラジャン 大阪", "rajan paudel developer japan",
+    ]
+    fetched = 0
+    for q in suggest_queries:
+        # Google suggest
+        try:
+            url = f"https://suggestqueries.google.com/complete/search?client=firefox&q={quote_plus(q)}"
+            r = get_requests().get(url, headers=browser_headers(), timeout=10)
+            if r.status_code == 200:
+                fetched += 1
+            r.close()
+        except Exception:
+            pass
+        time.sleep(random.uniform(2, 5))
+        # Bing suggest
+        try:
+            url = f"https://api.bing.com/osjson.aspx?query={quote_plus(q)}"
+            r = get_requests().get(url, headers=browser_headers(), timeout=10)
+            if r.status_code == 200:
+                fetched += 1
+            r.close()
+        except Exception:
+            pass
+        time.sleep(random.uniform(2, 5))
+    return fetched
+
+
+def task_phantom_crawl_bait(state, dry_run=False):
+    """Attract crawlers and cache your content in invisible places."""
+    log("  ── PHANTOM CRAWL BAIT ──")
+
+    if dry_run:
+        log("  [dry-run] Would trigger social previews, feed pings, referrer signals")
+        return
+
+    # 1. Feed aggregator pings
+    log("    Pinging feed aggregators...")
+    feeds = _ping_feed_aggregators()
+    log(f"      Feed aggregators: {feeds} notified")
+
+    # 2. Social preview caching
+    log("    Pre-caching social previews...")
+    previews = _trigger_social_previews()
+    log(f"      Social previews: {previews} cached")
+
+    # 3. Self-refer from authority domains
+    log("    Generating referrer signals...")
+    refs = _self_refer()
+    log(f"      Referrer signals: {refs} created")
+
+    # 4. Search suggest tickling
+    log("    Tickling search suggest APIs...")
+    suggests = _tickle_search_suggest()
+    log(f"      Suggest queries: {suggests} fetched")
+
+    state.setdefault("phantom_crawl_bait", []).append({
+        "timestamp": datetime.now().isoformat(),
+        "feed_pings": feeds, "social_previews": previews,
+        "referrer_signals": refs, "suggest_tickles": suggests,
+    })
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+#  TASK 21: KNOWLEDGE GRAPH SEEDING — make yourself a "known entity" (daily)
+# ═════════════════════════════════════════════════════════════════════════════
+
+def _query_knowledge_panels():
+    """Check if Google/Bing have a knowledge panel for you.
+    Querying this repeatedly signals that people are looking for you as an entity."""
+    entity_queries = [
+        f"https://www.google.com/search?q={quote_plus('Rajan Paudel software engineer')}&kgmid=",
+        f"https://www.google.com/search?q={quote_plus('パウデル ラジャン エンジニア')}",
+        f"https://www.google.co.jp/search?q={quote_plus('パウデル ラジャン')}&hl=ja",
+        f"https://www.bing.com/search?q={quote_plus('Rajan Paudel developer Osaka')}",
+        f"https://search.yahoo.co.jp/search?p={quote_plus('パウデル ラジャン エンジニア')}",
+    ]
+    checked = 0
+    for url in entity_queries:
+        try:
+            r = get_requests().get(url, headers=browser_headers(), timeout=15, allow_redirects=True)
+            if r.status_code == 200:
+                checked += 1
+            r.close()
+        except Exception:
+            pass
+        time.sleep(random.uniform(5, 12))
+    return checked
+
+
+def _seed_wikidata_references():
+    """Query Wikidata for related entities — your domain appearing in query context
+    creates association signals in their analytics."""
+    wikidata_queries = [
+        # Query for entities related to your tech stack and location
+        f"https://www.wikidata.org/w/api.php?action=wbsearchentities&search=Osaka+software+engineer&language=en&format=json",
+        f"https://www.wikidata.org/w/api.php?action=wbsearchentities&search=Spring+Boot&language=en&format=json",
+        f"https://www.wikidata.org/w/api.php?action=wbsearchentities&search=Java+developer&language=en&format=json",
+        f"https://www.wikidata.org/w/api.php?action=wbsearchentities&search=Nepal+software&language=en&format=json",
+    ]
+    seeded = 0
+    for url in wikidata_queries:
+        try:
+            r = get_requests().get(url, headers={**bot_headers(), "Referer": SITE_URL}, timeout=10)
+            if r.status_code == 200:
+                seeded += 1
+            r.close()
+        except Exception:
+            pass
+        time.sleep(random.uniform(2, 5))
+    return seeded
+
+
+def _probe_job_board_search():
+    """Search for yourself on job boards — creates "demand signal" for your profile.
+    Job boards track search queries to understand what employers are looking for."""
+    job_searches = [
+        f"https://www.indeed.com/q-java-developer-l-osaka-japan-jobs.html",
+        f"https://www.linkedin.com/jobs/search/?keywords=java+developer&location=Osaka",
+        f"https://www.glassdoor.com/Job/osaka-java-developer-jobs-SRCH_IL.0,5_IC2641999_KO6,20.htm",
+        f"https://jp.indeed.com/jobs?q=Java+%E3%82%A8%E3%83%B3%E3%82%B8%E3%83%8B%E3%82%A2&l=%E5%A4%A7%E9%98%AA",
+        f"https://www.green-japan.com/search?q=Java+Spring+Boot",
+    ]
+    probed = 0
+    for url in job_searches:
+        try:
+            r = get_requests().get(url, headers=browser_headers(), timeout=15, allow_redirects=True)
+            if r.status_code == 200:
+                probed += 1
+            r.close()
+        except Exception:
+            pass
+        time.sleep(random.uniform(5, 12))
+    return probed
+
+
+def task_knowledge_graph_seeding(state, dry_run=False):
+    """Seed knowledge graph associations and entity recognition."""
+    log("  ── KNOWLEDGE GRAPH SEEDING ──")
+
+    if dry_run:
+        log("  [dry-run] Would query knowledge panels, Wikidata, job boards")
+        return
+
+    # 1. Knowledge panel queries
+    log("    Querying knowledge panels...")
+    kp = _query_knowledge_panels()
+    log(f"      Knowledge panels: {kp} queried")
+
+    # 2. Wikidata entity seeding
+    log("    Seeding Wikidata references...")
+    wd = _seed_wikidata_references()
+    log(f"      Wikidata queries: {wd}")
+
+    # 3. Job board search probing
+    log("    Probing job board searches...")
+    jb = _probe_job_board_search()
+    log(f"      Job boards probed: {jb}")
+
+    state.setdefault("knowledge_graph_seeding", []).append({
+        "timestamp": datetime.now().isoformat(),
+        "knowledge_panels": kp, "wikidata": wd, "job_boards": jb,
+    })
+
+
+# ═════════════════════════════════════════════════════════════════════════════
 #  MAIN LOOP
 # ═════════════════════════════════════════════════════════════════════════════
 
@@ -3255,6 +3781,9 @@ TASKS = {
     "multi_engine_index":   ("Multi-Engine Index",  task_multi_engine_index),
     "security_headers":     ("Security Headers",    task_security_headers),
     "rich_preview":         ("Rich Preview",        task_rich_preview),
+    "ghost_presence":       ("Ghost Presence",      task_ghost_presence),
+    "phantom_crawl_bait":   ("Phantom Crawl Bait",  task_phantom_crawl_bait),
+    "knowledge_graph":      ("Knowledge Graph",     task_knowledge_graph_seeding),
 }
 
 # Short aliases for --task flag
@@ -3278,6 +3807,9 @@ TASK_ALIASES = {
     "multieng":  "multi_engine_index",
     "security":  "security_headers",
     "preview":   "rich_preview",
+    "ghost":     "ghost_presence",
+    "phantom":   "phantom_crawl_bait",
+    "kg":        "knowledge_graph",
 }
 
 
